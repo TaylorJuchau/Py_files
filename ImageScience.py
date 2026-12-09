@@ -11,20 +11,27 @@ from Functions import *
 
 from reproject import reproject_interp
 
+from scipy.optimize import curve_fit
 from scipy.ndimage import fourier_shift
 from scipy.ndimage import zoom, shift as ndi_shift
+from scipy.ndimage import map_coordinates
+from scipy.ndimage import binary_dilation
 
 from skimage.registration import phase_cross_correlation
+
 from reproject import reproject_interp as rpj
 
 from photutils.aperture import CircularAperture, CircularAnnulus, aperture_photometry
 from photutils.centroids import centroid_quadratic
 from photutils.detection import DAOStarFinder
+from photutils.background import Background2D, MedianBackground, StdBackgroundRMS
+from photutils.segmentation import detect_sources
 
 from astropy import constants as const
 from astropy.table import Table
 import astropy.units as u
 from astropy.io import fits
+from astropy.stats import SigmaClip
 from astropy.stats import sigma_clipped_stats
 from astropy.nddata import Cutout2D
 from astropy.coordinates import SkyCoord
@@ -39,7 +46,7 @@ from astropy.convolution import convolve, convolve_fft
 
 from astropy.visualization import ZScaleInterval, LogStretch, ImageNormalize, AsinhStretch
 
-from scipy.optimize import curve_fit
+
 
 
 def convert_to_fnu_sr(data, header, wcs):
@@ -329,7 +336,7 @@ class ImageScience:
         '''
 
         if out_name is None:
-
+            
             out_name = f'{other_image}_aligned'
 
         print(
@@ -369,7 +376,7 @@ class ImageScience:
         self.images[out_name] = reproj
         self.headers[out_name] = target_header.copy()
         self.wcs[out_name] = self.wcs[reference_image].copy()
-
+        
     def make_cutout(
         self,
         image_name,
@@ -506,6 +513,270 @@ class ImageScience:
 
         return cutout
 
+    def make_background_image(
+        self,
+        image_name,
+        box_size=100,
+        filter_size=3,
+        sigma=3.0,
+        maxiters=None,
+        mask_sources=True,
+        detection_sigma=3.0,
+        detection_fwhm=3.0,
+        mask_dilation=5,
+        out_name=None,
+        save_subtracted=False,
+        plot=False
+    ):
+        """
+        Estimate a smoothly varying 2D background image.
+
+        Uses source masking followed by mesh-based background estimation
+        and interpolation to the original image resolution.
+
+        Parameters
+        ----------
+        image_name : str
+            Name of image in self.images.
+
+        box_size : int or tuple
+            Background mesh size in pixels.
+            Larger values produce smoother background models.
+
+        filter_size : int or tuple
+            Median filter size applied to the coarse background mesh.
+            Use 1 to disable this filtering.
+
+        sigma : float
+            Sigma clipping threshold for background estimation.
+
+        maxiters : int or None
+            Maximum sigma clipping iterations.
+
+        mask_sources : bool
+            Whether to detect and mask bright sources before
+            estimating the background.
+
+        detection_sigma : float
+            Detection threshold in units of estimated image noise.
+
+        detection_fwhm : float
+            Gaussian smoothing FWHM in pixels used for source detection.
+
+        mask_dilation : int
+            Number of pixels to expand detected source masks.
+
+        out_name : str or None
+            Name used to store the background image.
+            Defaults to '{image_name}_background'.
+
+        save_subtracted : bool
+            Also store image minus background in self.images.
+
+        plot : bool
+            Display original image, background model, and residual.
+
+        Returns
+        -------
+        background : np.ndarray
+            Estimated background image, same shape and units
+            as the original image.
+        """
+
+        # --------------------------------------------------
+        # Load image
+        # --------------------------------------------------
+        image = np.asarray(
+            self.images[image_name],
+            dtype=float
+        )
+
+        if image.ndim != 2:
+            raise ValueError("Background estimation requires a 2D image.")
+
+        if out_name is None:
+            out_name = f'{image_name}_background'
+
+        # Invalid pixels must not contribute to background estimation
+        invalid_mask = ~np.isfinite(image)
+
+        # --------------------------------------------------
+        # Configure sigma clipping
+        # --------------------------------------------------
+        sigma_clipper = SigmaClip(
+            sigma=sigma,
+            maxiters=maxiters,
+            cenfunc='median',
+            stdfunc='mad_std'
+        )
+
+        # --------------------------------------------------
+        # Optionally detect and mask bright sources
+        # --------------------------------------------------
+        source_mask = np.zeros(image.shape, dtype=bool)
+
+        if mask_sources:
+
+            # Estimate initial global noise level.
+            # This is used for detection, not for the final background.
+            mean, median, std = sigma_clipped_stats(
+                image,
+                mask=invalid_mask,
+                sigma=sigma,
+                maxiters=maxiters
+            )
+
+            if not np.isfinite(std) or std <= 0:
+                raise ValueError(
+                    "Could not estimate a valid noise level "
+                    "for source detection."
+                )
+
+            # Smooth for source detection only.
+            # Original data are used for background estimation.
+            kernel = Gaussian2DKernel(
+                x_stddev=detection_fwhm / 2.35482
+            )
+
+            # Replace invalid pixels only in the detection image
+            detection_image = np.where(
+                invalid_mask,
+                median,
+                image
+            )
+
+            from astropy.convolution import convolve
+
+            smoothed = convolve(
+                detection_image,
+                kernel,
+                boundary='extend'
+            )
+
+            # Detect positive structures above global median
+            threshold = median + detection_sigma * std
+
+            segmentation = detect_sources(
+                smoothed,
+                threshold,
+                npixels=5,
+                mask=invalid_mask
+            )
+
+            if segmentation is not None:
+
+                source_mask = segmentation.data > 0
+
+                if mask_dilation > 0:
+                    source_mask = binary_dilation(
+                        source_mask,
+                        iterations=mask_dilation
+                    )
+
+        combined_mask = source_mask | invalid_mask
+
+        # --------------------------------------------------
+        # Estimate the 2D background
+        # --------------------------------------------------
+        bkg = Background2D(
+            image,
+            box_size=box_size,
+            filter_size=filter_size,
+            sigma_clip=sigma_clipper,
+            bkg_estimator=MedianBackground(),
+            bkgrms_estimator=StdBackgroundRMS(),
+            mask=combined_mask,
+            exclude_percentile=50
+        )
+
+        background = bkg.background
+
+        # --------------------------------------------------
+        # Calculate background-subtracted image
+        # --------------------------------------------------
+        residual = image - background
+
+        # Preserve invalid regions
+        background[invalid_mask] = np.nan
+        residual[invalid_mask] = np.nan
+
+        # --------------------------------------------------
+        # Store results in ImageScience
+        # --------------------------------------------------
+        self.images[out_name] = background
+
+        self.headers[out_name] = self.headers[image_name].copy()
+        self.wcs[out_name] = self.wcs[image_name]
+
+        if save_subtracted:
+
+            residual_name = f'{image_name}_background_subtracted'
+
+            self.images[residual_name] = residual
+            self.headers[residual_name] = self.headers[image_name].copy()
+            self.wcs[residual_name] = self.wcs[image_name]
+
+        # --------------------------------------------------
+        # Plot diagnostic comparison
+        # --------------------------------------------------
+        if plot:
+
+            fig, axes = plt.subplots(
+                1, 3,
+                figsize=(16, 5)
+            )
+
+            finite = np.isfinite(image)
+
+            vmin, vmax = np.nanpercentile(
+                image[finite],
+                [1, 99]
+            )
+
+            axes[0].imshow(
+                image,
+                origin='lower',
+                cmap='gray',
+                vmin=vmin,
+                vmax=vmax
+            )
+
+            axes[0].set_title('Original image')
+
+            bmin, bmax = np.nanpercentile(
+                background[np.isfinite(background)],
+                [1, 99]
+            )
+
+            axes[1].imshow(
+                background,
+                origin='lower',
+                cmap='gray',
+                vmin=bmin,
+                vmax=bmax
+            )
+
+            axes[1].set_title('Estimated background')
+
+            axes[2].imshow(
+                residual,
+                origin='lower',
+                cmap='gray',
+                vmin=vmin - bmax,
+                vmax=vmax - bmin
+            )
+
+            axes[2].set_title('Background-subtracted image')
+
+            for ax in axes:
+                ax.set_xlabel('X pixel')
+                ax.set_ylabel('Y pixel')
+
+            fig.tight_layout()
+            plt.show()
+
+        return background
+
     def get_pa(self, wcs_name):
 
         if self.wcs[wcs_name].wcs.has_cd():
@@ -629,14 +900,18 @@ class ImageScience:
         # --------------------------------------------------
         if 'PIXAR_SR' in header:
             return float(header['PIXAR_SR'])*u.sr
-
+        try:
+            pix_area = ((proj_plane_pixel_area(self.wcs[name]))*u.deg**2).to(u.sr)   
+            return pix_area
+        except:
+            print('Default pixel area computation using projected plane from wcs failed, reading header info...')         
         # --------------------------------------------------
         # Determine coordinate units
         # --------------------------------------------------
         cunit1 = header.get('CUNIT1')
         cunit2 = header.get('CUNIT2')
         if cunit1 is None:
-            return ((proj_plane_pixel_area(self.wcs[name]))*u.deg**2).to(u.sr)
+            print('Could not find CUNIT1/CUNIT2 in header')
 
         try:
             unit1 = u.Unit(cunit1)
@@ -1186,7 +1461,10 @@ class ImageScience:
         loc,
         radius,
         background_annulus_thickness,
-        buffer=0*u.arcsec
+        buffer=0*u.arcsec,
+        sigma_clip=3,
+        sigma_clip_maxiters=None,
+        sigma_clip_cenfunc='median'
     ):
 
         """
@@ -1196,6 +1474,7 @@ class ImageScience:
         Uses:
             - fractional pixel overlap
             - median background estimate per pixel
+            - optional sigma clipping before median background
             - may still overestimate background in crowded fields
 
         Parameters
@@ -1212,6 +1491,11 @@ class ImageScience:
 
         buffer : astropy Quantity
             Gap between source aperture and annulus.
+
+        sigma_clip : float
+            optional sigma clipping of background annulus prior to median computation
+        sigma_clip_maxiters=5,
+        sigma_clip_cenfunc='median'
 
         Returns
         -------
@@ -1266,7 +1550,6 @@ class ImageScience:
                 u.erg / (u.s * u.cm**2)
             )
             pixel_area = self.get_pix_area(image_name)
-
             image_quantity = (
                 (image * original_units) /
                 pixel_area
@@ -1279,11 +1562,14 @@ class ImageScience:
             )
 
         pix_area = self.get_pix_area(image_name)
+
         try:
             pixel_scale_deg = proj_plane_pixel_scales(wcs)[0]
         except:
             print('Pixel size not found in header, aperture photometry failed')
             return None
+        #print(f'Pixel area in image : {pix_area}, consistent with scale? {(((pixel_scale_deg*u.deg)**2).to(u.sr) - pix_area)/pix_area}% diff')
+
         #TJ convert to pixel units instead of angular
         source_radius_pixels = (radius.to_value(u.deg) / pixel_scale_deg)
 
@@ -1315,6 +1601,7 @@ class ImageScience:
             source_aperture,
             method='exact'
         )['aperture_sum'][0] * pix_area
+
         source_area_pixels = (
             source_aperture.area
         )
@@ -1361,8 +1648,37 @@ class ImageScience:
                 annulus_weights
             )
 
-            background_surface_brightness = (np.nanmedian(intrinsic_pixel_values) * image_quantity.unit)
+            # TJ optionally sigma clip background annulus pixels
+            # =====================================================
+            if sigma_clip is not None:
 
+                clipper = SigmaClip(
+                    sigma=sigma_clip,
+                    maxiters=sigma_clip_maxiters,
+                    cenfunc=sigma_clip_cenfunc,
+                    stdfunc='std'
+                )
+
+                clipped_values = clipper(
+                    intrinsic_pixel_values,
+                    masked=True
+                )
+
+                background_values = clipped_values.compressed()
+
+            else:
+                background_values = intrinsic_pixel_values
+
+            # TJ calculate median background surface brightness
+            # =====================================================
+            if background_values.size == 0:
+                background_surface_brightness = (
+                    np.nan * image_quantity.unit
+                )
+            else:
+                background_surface_brightness = (
+                    np.nanmedian(background_values) * image_quantity.unit
+                )
             background_flux = (background_surface_brightness * pix_area * source_area_pixels)
 
             annulus_area_pixels = np.sum(annulus_weights)
@@ -1382,7 +1698,6 @@ class ImageScience:
             'source_area_pixels': source_area_pixels,
             'annulus_area_pixels': annulus_area_pixels
         }
-
 
     def select_aperture(
         self,
@@ -1610,7 +1925,7 @@ class ImageScience:
                 print(f'  RA     = {state["final_loc"].ra.deg:.8f} deg')
                 print(f'  Dec    = {state["final_loc"].dec.deg:.8f} deg')
                 print(f'  Radius = {state["final_radius"]:.4f}')
-                print('Now call loc, radius in the next cell using the output.')
+                print('Now call loc, radius = output() in the next cell using the output variable.')
 
         confirm_button.on_click(on_confirm)
 
@@ -1629,7 +1944,6 @@ class ImageScience:
             return state['final_loc'], state['final_radius']
 
         return get_result
-
 
     def get_equivalent_width(self,
         feature_image_name,
@@ -1930,7 +2244,557 @@ class ImageScience:
             sources['sky_coord'] = sky_coords
 
         return sources
+    
+    def get_signal_to_noise(
+        self,
+        image_name,
+        loc,
+        radius,
+        background_annulus_thickness,
+        buffer=0 * u.arcsec,
+        sigma_clip=3.0,
+        maxiters=5,
+        return_details=False,
+    ):
+        """Estimate the aperture signal-to-noise ratio of a source.
 
+        The source signal is the exact-overlap circular-aperture sum after
+        subtracting the median local background. The noise estimate uses the
+        robust standard deviation of pixels in a surrounding annulus and
+        includes an approximate term for uncertainty in the estimated median
+        background.
+
+        Parameters
+        ----------
+        image_name : str
+            Key of the image stored in this ``ImageScience`` instance.
+        loc : astropy.coordinates.SkyCoord or sequence of two floats
+            Source location as a SkyCoord or ``[ra, dec]`` in degrees.
+        radius : astropy.units.Quantity
+            Circular source-aperture radius (angular units).
+        background_annulus_thickness : astropy.units.Quantity
+            Width of the background annulus (angular units). Must be > 0.
+        buffer : astropy.units.Quantity, optional
+            Gap between the source aperture and background annulus.
+        sigma_clip : float, optional
+            Sigma-clipping threshold used to estimate the local background
+            scatter.
+        maxiters : int or None, optional
+            Maximum sigma-clipping iterations.
+        return_details : bool, optional
+            If True, return a dictionary containing S/N and intermediate
+            measurements; otherwise return only the S/N as a float.
+
+        Returns
+        -------
+        float or dict
+            Signal-to-noise ratio, or a dictionary if ``return_details=True``.
+
+        Notes
+        -----
+        This estimates noise from local pixel scatter and assumes independent
+        pixels. Resampling, convolution, and drizzling can correlate neighboring
+        pixels, so the resulting S/N may be optimistic for such images. It is
+        not a detector Poisson-noise estimate; use an uncertainty map when one
+        is available for a more complete noise model.
+        """
+        image = np.asarray(self.images[image_name], dtype=float)
+        wcs = self.wcs[image_name]
+
+        if isinstance(loc, SkyCoord):
+            sky_loc = loc
+        elif isinstance(loc, (list, tuple, np.ndarray)) and len(loc) == 2:
+            sky_loc = SkyCoord(ra=loc[0] * u.deg, dec=loc[1] * u.deg)
+        else:
+            raise ValueError('loc must be a SkyCoord or [ra, dec] in degrees.')
+
+        if not isinstance(radius, u.Quantity) or not isinstance(
+            background_annulus_thickness, u.Quantity
+        ) or not isinstance(buffer, u.Quantity):
+            raise TypeError('radius, background_annulus_thickness, and buffer must be astropy Quantities.')
+        if radius <= 0 * radius.unit:
+            raise ValueError('radius must be positive.')
+        if background_annulus_thickness <= 0 * background_annulus_thickness.unit:
+            raise ValueError('background_annulus_thickness must be positive.')
+        if buffer < 0 * buffer.unit:
+            raise ValueError('buffer cannot be negative.')
+
+        # Convert angular radii to pixels using the image's local pixel scale.
+        pixel_scale = self.get_pix_scale(image_name).to(u.arcsec)
+        r_pix = radius.to(u.arcsec).value / pixel_scale.value
+        gap_pix = buffer.to(u.arcsec).value / pixel_scale.value
+        ann_width_pix = background_annulus_thickness.to(u.arcsec).value / pixel_scale.value
+        x, y = wcs.world_to_pixel(sky_loc)
+        if not np.isfinite(x) or not np.isfinite(y):
+            raise ValueError('Source location could not be mapped to finite pixel coordinates.')
+
+        source_aperture = CircularAperture((x, y), r=r_pix)
+        annulus = CircularAnnulus(
+            (x, y),
+            r_in=r_pix + gap_pix,
+            r_out=r_pix + gap_pix + ann_width_pix,
+        )
+
+        # Exact fractional-pixel weights for the source aperture.
+        source_mask = source_aperture.to_mask(method='exact')
+        source_cutout = source_mask.multiply(image, fill_value=np.nan)
+        source_weights = source_mask.data
+        valid_source = np.isfinite(source_cutout) & (source_weights > 0)
+        if not np.any(valid_source):
+            raise ValueError('The source aperture contains no finite image pixels.')
+
+        # Use pixels substantially covered by the annulus for a robust local
+        # background/noise estimate; exclude NaNs and infinities.
+        annulus_mask = annulus.to_mask(method='center')
+        annulus_cutout = annulus_mask.multiply(image, fill_value=np.nan)
+        valid_bg = np.isfinite(annulus_cutout)
+        bg_values = annulus_cutout[valid_bg]
+        if bg_values.size < 10:
+            raise ValueError(
+                f'Insufficient valid background pixels ({bg_values.size}); '
+                'increase the annulus size or choose another location.'
+            )
+
+        _, background, background_std = sigma_clipped_stats(
+            bg_values, sigma=sigma_clip, maxiters=maxiters
+        )
+        if not np.isfinite(background_std) or background_std <= 0:
+            raise ValueError('Could not estimate a positive finite background scatter.')
+
+        # Weighted aperture sum, with the local median background removed.
+        weights = source_weights[valid_source]
+        values = source_cutout[valid_source]
+        aperture_area_pix = np.sum(weights)
+        net_signal = np.sum((values - background) * weights)
+
+        # Independent-pixel noise plus uncertainty in the background level.
+        n_bg = bg_values.size
+        variance_pixels = background_std**2 * np.sum(weights**2)
+        variance_background = background_std**2 * aperture_area_pix**2 / n_bg
+        noise = np.sqrt(variance_pixels + variance_background)
+        snr = net_signal / noise if noise > 0 else np.nan
+
+        if not return_details:
+            return float(snr)
+
+        return {
+            'snr': float(snr),
+            'net_signal': float(net_signal),
+            'noise': float(noise),
+            'background_per_pixel': float(background),
+            'background_std_per_pixel': float(background_std),
+            'source_area_pixels': float(aperture_area_pix),
+            'background_pixels': int(n_bg),
+            'pixel_location': (float(x), float(y)),
+        }
+    
+    def characterize_source(
+        self,
+        image_name,
+        loc,
+        max_distance=0.5 * u.arcsec,
+        n_angles=12,
+        samples_per_pixel=2,
+        image_percentiles=(1, 99),
+        arrow_start_fraction=0.85,
+        arrow_end_fraction=0.55
+    ):
+        """
+        Characterize a source using radial intensity profiles along multiple
+        lines through its center, for one or more images.
+
+        Creates a two-column collage for each image:
+            Left:  Image cutout with inward-pointing, color-coded arrows.
+            Right: Intensity profiles along the corresponding directions.
+
+        Parameters
+        ----------
+        image_name : str or list of str
+            Name of one image in self.images, or a list of image names.
+            All images are analyzed at the same sky coordinate.
+
+        loc : SkyCoord or list/tuple
+            Source center as an astropy SkyCoord or [RA, Dec] in degrees.
+
+        max_distance : astropy.units.Quantity
+            Half-length of each profile, measured from the center.
+            Also determines the approximate image cutout size and arrow
+            positions. Defaults to 0.5 arcsec.
+
+        n_angles : int
+            Number of profiles and arrows. Defaults to 12, with 15-degree
+            angular increments over 180 degrees.
+
+        samples_per_pixel : int
+            Number of samples per pixel along each profile.
+
+        image_percentiles : tuple
+            Lower and upper percentiles used to set the display limits
+            independently for each image.
+
+        arrow_start_fraction : float
+            Arrow tail distance from the center, as a fraction of
+            max_distance. Defaults to 0.85.
+
+        arrow_end_fraction : float
+            Arrow tip distance from the center, as a fraction of
+            max_distance. Defaults to 0.55. Must be less than
+            arrow_start_fraction.
+
+        Returns
+        -------
+        results : dict
+            Contains:
+                'figure' : Matplotlib figure
+                'image_axes' : Image-panel axes, one per image
+                'profile_axes' : Profile-panel axes, one per image
+                'images' : Dictionary of per-image analysis results
+
+            Each entry in results['images'] contains:
+                'distance' : Signed distances in arcseconds
+                'profiles' : Dictionary mapping angle to intensity profile
+                'angles' : Angles in degrees
+                'center_pixel' : (x, y) pixel coordinates
+                'pixel_scale' : Pixel scale in arcsec/pixel
+
+        Notes
+        -----
+        Profiles are sampled using bilinear interpolation. They represent
+        image intensity along a line, not aperture-integrated flux.
+
+        The angle is measured in the image pixel-coordinate plane. The
+        displayed cutout is centered on the supplied sky coordinate.
+
+        Arrows indicate the positive direction along each sampled axis.
+        Each profile itself extends in both directions from the center.
+        """
+
+        import matplotlib.pyplot as plt
+        from scipy.ndimage import map_coordinates
+
+        # --------------------------------------------------
+        # Normalize image_name to a list
+        # --------------------------------------------------
+        if isinstance(image_name, str):
+            image_names = [image_name]
+        elif isinstance(image_name, (list, tuple)):
+            image_names = list(image_name)
+        else:
+            raise TypeError(
+                "image_name must be a string or a list/tuple of strings."
+            )
+
+        if not image_names:
+            raise ValueError("image_name cannot be an empty list.")
+
+        if not all(isinstance(name, str) for name in image_names):
+            raise TypeError("Every image name must be a string.")
+
+        # --------------------------------------------------
+        # Validate parameters
+        # --------------------------------------------------
+        if not isinstance(loc, SkyCoord):
+            if isinstance(loc, (list, tuple, np.ndarray)) and len(loc) == 2:
+                loc = SkyCoord(
+                    ra=loc[0] * u.deg,
+                    dec=loc[1] * u.deg
+                )
+            else:
+                raise ValueError(
+                    "loc must be a SkyCoord or [RA, Dec] in degrees."
+                )
+
+        if not isinstance(max_distance, u.Quantity):
+            raise ValueError("max_distance must have angular units.")
+
+        max_distance = max_distance.to(u.arcsec)
+
+        if max_distance <= 0 * u.arcsec:
+            raise ValueError("max_distance must be positive.")
+
+        if not isinstance(n_angles, (int, np.integer)) or n_angles < 1:
+            raise ValueError("n_angles must be a positive integer.")
+
+        if (
+            not isinstance(samples_per_pixel, (int, np.integer))
+            or samples_per_pixel < 1
+        ):
+            raise ValueError("samples_per_pixel must be a positive integer.")
+
+        if not (
+            0 <= arrow_end_fraction < arrow_start_fraction <= 1
+        ):
+            raise ValueError(
+                "Require 0 <= arrow_end_fraction < arrow_start_fraction <= 1."
+            )
+
+        # Check image names before plotting
+        for name in image_names:
+            if name not in self.images:
+                raise KeyError(f"Image '{name}' not found in self.images.")
+
+            if name not in self.wcs:
+                raise KeyError(f"WCS for image '{name}' not found in self.wcs.")
+
+            if np.asarray(self.images[name]).ndim != 2:
+                raise ValueError(f"Image '{name}' must be a 2D image.")
+
+        # Angles define distinct axes over 180 degrees
+        angles = np.arange(n_angles) * (180.0 / n_angles)
+
+        # One consistent color per angle, shared by arrows and profiles
+        cmap = plt.get_cmap('turbo')
+        colors = cmap(np.linspace(0.02, 0.98, n_angles))
+
+        # --------------------------------------------------
+        # Set up the collage: one row per image, two columns
+        # --------------------------------------------------
+        n_images = len(image_names)
+
+        fig, axes = plt.subplots(
+            nrows=n_images,
+            ncols=2,
+            figsize=(12, 4.5 * n_images),
+            squeeze=False,
+            gridspec_kw={'width_ratios': [1, 1.4]}
+        )
+
+        results_by_image = {}
+
+        # --------------------------------------------------
+        # Analyze each image independently
+        # --------------------------------------------------
+        for row, name in enumerate(image_names):
+
+            image = np.asarray(self.images[name], dtype=float)
+            wcs = self.wcs[name]
+
+            image_ax = axes[row, 0]
+            profile_ax = axes[row, 1]
+
+            # Convert source position to pixel coordinates
+            x_center, y_center = wcs.world_to_pixel(loc)
+
+            # Pixel scale in arcsec/pixel
+            pixel_scale = self.get_pix_scale(name).to(u.arcsec)
+
+            max_distance_pix = (
+                max_distance / pixel_scale
+            ).to_value(u.dimensionless_unscaled)
+
+            # Distance samples in pixels, including the exact center
+            n_half = max(
+                1,
+                int(np.ceil(max_distance_pix * samples_per_pixel))
+            )
+
+            distance_pix = np.linspace(
+                -max_distance_pix,
+                max_distance_pix,
+                2 * n_half + 1
+            )
+
+            distance_arcsec = (
+                distance_pix * pixel_scale.to_value(u.arcsec)
+            )
+
+            # ----------------------------------------------
+            # Display a cutout centered on the source
+            # ----------------------------------------------
+            cutout_radius_pix = 1.15 * max_distance_pix
+
+            # Determine cutout bounds, clipped to the image boundaries
+            x0 = max(0, int(np.floor(x_center - cutout_radius_pix)))
+            x1 = min(image.shape[1], int(np.ceil(x_center + cutout_radius_pix)) + 1)
+
+            y0 = max(0, int(np.floor(y_center - cutout_radius_pix)))
+            y1 = min(image.shape[0], int(np.ceil(y_center + cutout_radius_pix)) + 1)
+
+            cutout = image[y0:y1, x0:x1]
+            valid_pixels = cutout[np.isfinite(cutout)]
+
+            if valid_pixels.size == 0:
+                raise ValueError(
+                    f"No finite pixels in the displayed cutout for '{name}'."
+                )
+
+            # Determine display limits from the local cutout, not the full image
+            vmin, vmax = np.nanpercentile(
+                valid_pixels, image_percentiles
+            )
+
+            if not np.isfinite(vmin) or not np.isfinite(vmax):
+                raise ValueError(
+                    f"Could not determine display limits for image '{name}'."
+                )
+
+            if vmax <= vmin:
+                vmax = vmin + max(abs(vmin) * 1e-6, 1e-30)
+
+            # Asinh stretch: reveals faint structure without losing the bright core
+            norm = ImageNormalize(
+                vmin=vmin,
+                vmax=vmax,
+                stretch=AsinhStretch(a=0.1),
+                clip=True
+            )
+
+            image_ax.imshow(
+                cutout,
+                origin='lower',
+                cmap='gray',
+                norm=norm,
+                interpolation='nearest',
+                extent=(x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5)
+            )
+
+            # Keep coordinates in the original image's pixel system
+            image_ax.set_xlim(
+                x_center - cutout_radius_pix,
+                x_center + cutout_radius_pix
+            )
+            image_ax.set_ylim(
+                y_center - cutout_radius_pix,
+                y_center + cutout_radius_pix
+            )
+
+            image_ax.set_aspect('equal')
+            image_ax.set_title(f'{name}')
+            image_ax.set_xlabel('X pixel')
+            image_ax.set_ylabel('Y pixel')
+
+            # Mark the source center
+            image_ax.plot(
+                x_center,
+                y_center,
+                marker='+',
+                color='red',
+                markersize=10,
+                markeredgewidth=1.5
+            )
+
+            # Mark the center
+            image_ax.plot(
+                x_center,
+                y_center,
+                marker='+',
+                color='white',
+                markersize=10,
+                markeredgewidth=1.5
+            )
+
+            # ----------------------------------------------
+            # Sample profiles and draw matching arrows
+            # ----------------------------------------------
+            profiles = {}
+
+            for i, angle in enumerate(angles):
+
+                theta = np.deg2rad(angle)
+
+                dx = np.cos(theta)
+                dy = np.sin(theta)
+
+                # Coordinates along the entire line
+                x_positions = x_center + distance_pix * dx
+                y_positions = y_center + distance_pix * dy
+
+                # Bilinear interpolation; coordinates are (row, column)
+                profile = map_coordinates(
+                    image,
+                    [y_positions, x_positions],
+                    order=1,
+                    mode='constant',
+                    cval=np.nan,
+                    prefilter=False
+                )
+
+                profiles[float(angle)] = profile
+
+                color = colors[i]
+
+                # Draw an arrow pointing inward toward the source center.
+                # Arrow geometry matches the direction used for sampling.
+                x_tail = (
+                    x_center
+                    + arrow_start_fraction * max_distance_pix * dx
+                )
+                y_tail = (
+                    y_center
+                    + arrow_start_fraction * max_distance_pix * dy
+                )
+
+                x_tip = (
+                    x_center
+                    + arrow_end_fraction * max_distance_pix * dx
+                )
+                y_tip = (
+                    y_center
+                    + arrow_end_fraction * max_distance_pix * dy
+                )
+
+                image_ax.annotate(
+                    '',
+                    xy=(x_tip, y_tip),
+                    xytext=(x_tail, y_tail),
+                    arrowprops={
+                        'arrowstyle': '-|>',
+                        'color': color,
+                        'linewidth': 1.6,
+                        'mutation_scale': 12
+                    }
+                )
+
+                # Plot profile using the same color as its arrow
+                profile_ax.plot(
+                    distance_arcsec,
+                    profile,
+                    color=color,
+                    linewidth=1.0,
+                    alpha=0.9,
+                    label=f'{angle:.0f}°'
+                )
+
+            # ----------------------------------------------
+            # Format the profile panel
+            # ----------------------------------------------
+            profile_ax.axvline(
+                0,
+                color='black',
+                linestyle='--',
+                linewidth=0.8,
+                alpha=0.6
+            )
+
+            profile_ax.set_title(f'{name}: directional intensity profiles')
+            profile_ax.set_xlabel('Signed distance from center (arcsec)')
+            profile_ax.set_ylabel('Image intensity')
+            profile_ax.grid(alpha=0.2)
+
+            profile_ax.legend(
+                title='Arrow angle',
+                fontsize=8,
+                ncol=3
+            )
+
+            results_by_image[name] = {
+                'distance': distance_arcsec,
+                'profiles': profiles,
+                'angles': angles.copy(),
+                'center_pixel': (x_center, y_center),
+                'pixel_scale': pixel_scale
+            }
+
+        fig.tight_layout()
+        plt.show()
+
+        return {
+            'figure': fig,
+            'image_axes': axes[:, 0],
+            'profile_axes': axes[:, 1],
+            'images': results_by_image
+        }
+        
     def display(self, names, loc=None, radius=None, bg_ann=0*u.arcsec, buffer=0*u.arcsec, ncols=3, cmap='viridis', zoom=5, show_grid=False, vmin=None, vmax=None):
         """
         Create a collage of cutout images with an aperture overlay.
@@ -1963,7 +2827,8 @@ class ImageScience:
                 loc_sky = SkyCoord(ra=loc[0]*u.deg, dec=loc[1]*u.deg, frame='icrs')
             else:
                 loc_sky = loc
-
+        if type(names) == str:
+            names = [names]
         n_images = len(names)
         nrows = int(np.ceil(n_images / ncols))
 
@@ -2060,6 +2925,379 @@ class ImageScience:
 
         plt.tight_layout()
         plt.show()
+
+    def three_color_image(
+        self,
+        red_image,
+        green_image,
+        blue_image,
+        location,
+        radius,
+        stretch=0.1,
+        percentiles=(1, 99.5),
+        scales=(1.0, 1.0, 1.0),
+        figsize=(12, 14),
+        show=True
+    ):
+        """
+        Create an RGB composite with individual filter cutouts above it.
+
+        Images are aligned to the red image using self.align_images()
+        if their array shapes differ.
+
+        Parameters
+        ----------
+        red_image, green_image, blue_image : str
+            Names of images stored in self.images.
+
+        location : SkyCoord or [RA, Dec]
+            Sky coordinates of the image center.
+
+        radius : astropy.units.Quantity
+            Angular distance from center to each edge of the cutout.
+
+        stretch : float
+            Asinh stretch parameter. Smaller values emphasize faint emission.
+
+        percentiles : tuple
+            Lower and upper percentiles used for normalization.
+
+        scales : tuple
+            Relative brightness scaling for R, G, B.
+
+        figsize : tuple
+            Matplotlib figure size.
+
+        show : bool
+            Whether to display the figure.
+
+        Returns
+        -------
+        fig : matplotlib.figure.Figure
+            Figure containing the RGB composite and individual filters.
+
+        rgb : np.ndarray
+            RGB composite array.
+
+        cutouts : dict
+            Dictionary of individual aligned filter cutouts.
+        """
+
+
+
+        # --------------------------------------------------
+        # Validate location
+        # --------------------------------------------------
+        if not isinstance(location, SkyCoord):
+            location = SkyCoord(
+                ra=location[0] * u.deg,
+                dec=location[1] * u.deg
+            )
+
+        if not isinstance(radius, u.Quantity):
+            raise ValueError("radius must have angular units.")
+
+        if radius <= 0 * u.arcsec:
+            raise ValueError("radius must be positive.")
+
+        if stretch <= 0:
+            raise ValueError("stretch must be positive.")
+
+        if not 0 <= percentiles[0] < percentiles[1] <= 100:
+            raise ValueError("Invalid percentile limits.")
+
+        # --------------------------------------------------
+        # Create reference cutout from the red image
+        # --------------------------------------------------
+        from reproject import reproject_interp
+
+        image_names = [red_image, green_image, blue_image]
+
+        for name in image_names:
+            if name not in self.images:
+                raise KeyError(f"Image '{name}' not found.")
+
+            if name not in self.wcs:
+                raise KeyError(f"WCS for '{name}' not found.")
+
+        reference_cutout = Cutout2D(
+            np.asarray(self.images[red_image], dtype=float),
+            position=location,
+            size=(6 * radius, 6 * radius),
+            wcs=self.wcs[red_image].celestial,
+            mode='partial',
+            fill_value=np.nan
+        )
+
+        target_wcs = reference_cutout.wcs
+        target_shape = reference_cutout.data.shape
+
+        cutouts = {
+            red_image: reference_cutout.data.copy()
+        }
+
+        # --------------------------------------------------
+        # Extract and align only the requested sky region
+        # --------------------------------------------------
+        for name in [green_image, blue_image]:
+
+            # Extract a slightly larger region than the reference
+            # to accommodate small WCS differences and rotations.
+            source_cutout = Cutout2D(
+                np.asarray(self.images[name], dtype=float),
+                position=location,
+                size=(6 * radius, 6 * radius),
+                wcs=self.wcs[name].celestial,
+                mode='partial',
+                fill_value=np.nan
+            )
+
+            # Reproject only this cutout onto the red image's grid
+            aligned_data, footprint = reproject_interp(
+                (
+                    source_cutout.data,
+                    source_cutout.wcs
+                ),
+                target_wcs,
+                shape_out=target_shape
+            )
+
+            aligned_data[footprint <= 0] = np.nan
+
+            cutouts[name] = aligned_data
+        # --------------------------------------------------
+        # Normalize each channel using aperture pixels only
+        # --------------------------------------------------
+
+        # Center of the aperture in cutout pixel coordinates
+        x_center, y_center = target_wcs.world_to_pixel(location)
+
+        # Angular pixel scale from the cutout WCS
+        pixel_scale_deg = np.mean(
+            proj_plane_pixel_scales(target_wcs)
+        )
+
+        radius_pix = radius.to_value(u.deg) / pixel_scale_deg
+
+        # Create aperture mask
+        aperture = CircularAperture(
+            (x_center, y_center),
+            r=radius_pix
+        )
+
+        # Full-image fractional pixel overlap mask
+        aperture_mask = aperture.to_mask(method='exact').to_image(
+            target_shape
+        )
+
+        # Select pixels whose centers are approximately within the aperture.
+        # Fractional overlap can be used for photometry, but for display
+        # scaling we only need a representative set of aperture pixels.
+        inside_aperture = aperture_mask > 0.5
+
+        def normalize_channel(data):
+
+            # Only aperture pixels determine the intensity limits
+            aperture_values = data[
+                inside_aperture & np.isfinite(data)
+            ]
+
+            if aperture_values.size == 0:
+                print("No valid pixels found inside the aperture.")
+                return np.zeros_like(data, dtype=float)
+
+            vmin, vmax = np.percentile(
+                aperture_values,
+                percentiles
+            )
+
+            if vmax <= vmin:
+                return np.zeros_like(data, dtype=float)
+
+            # Apply these aperture-derived limits to the entire cutout
+            normalized = (data - vmin) / (vmax - vmin)
+
+            normalized = np.clip(normalized, 0, 1)
+
+            normalized = AsinhStretch(a=stretch)(normalized)
+
+            return np.nan_to_num(
+                normalized,
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0
+            )
+
+        red = normalize_channel(cutouts[red_image])
+        green = normalize_channel(cutouts[green_image])
+        blue = normalize_channel(cutouts[blue_image])
+
+        # --------------------------------------------------
+        # Optional manual RGB brightness scaling
+        # --------------------------------------------------
+        if scales is None:
+            scales = (1.0, 1.0, 1.0)
+        
+        if len(scales) != 3 or any(s < 0 for s in scales):
+            raise ValueError(
+                "scales must be None or three nonnegative values."
+            )
+
+        rgb = np.stack(
+            [
+                red * scales[0],
+                green * scales[1],
+                blue * scales[2]
+            ],
+            axis=-1        
+        )
+        rgb = np.clip(rgb, 0, 1)
+        # --------------------------------------------------
+        # Construct RGB composite
+        # --------------------------------------------------
+        rgb = np.stack(
+            [
+                red * scales[0],
+                green * scales[1],
+                blue * scales[2]
+            ],
+            axis=-1
+        )
+
+        rgb = np.clip(rgb, 0, 1)
+        # --------------------------------------------------
+        # Plot tightly packed RGB collage
+        # --------------------------------------------------
+        
+        # All cutouts share the same shape and WCS
+        ny, nx = rgb.shape[:2]
+
+        # Center of the requested sky location in cutout pixels
+        x_center, y_center = target_wcs.world_to_pixel(location)
+
+        # Convert angular aperture radius into pixel radius
+        pixel_scale = self.get_pix_scale(red_image).to(u.arcsec)
+
+        radius_pix = (
+            radius.to(u.arcsec) / pixel_scale
+        ).to_value(u.dimensionless_unscaled)
+
+        # Layout:
+        # Top row: three square images, each 1/3 of total width
+        # Bottom: one square RGB image spanning total width
+        #
+        # Total aspect ratio = width : height = 3 : 4
+        
+        fig = plt.figure(
+            figsize=(figsize[0], figsize[0] * 4 / 3),
+            facecolor='black'
+        )
+
+        # Axes positions in normalized figure coordinates
+        # [left, bottom, width, height]
+        #
+        # Top images occupy the top quarter of figure height.
+        # RGB occupies the bottom three quarters.
+
+        axes_top = [
+            fig.add_axes([0.0, 0.75, 1/3, 0.25]),
+            fig.add_axes([1/3, 0.75, 1/3, 0.25]),
+            fig.add_axes([2/3, 0.75, 1/3, 0.25])
+        ]
+
+        ax_rgb = fig.add_axes([0.0, 0.0, 1.0, 0.75])
+
+        channel_info = [
+            (red_image, red, 'red'),
+            (green_image, green, 'limegreen'),
+            (blue_image, blue, 'dodgerblue')
+        ]
+
+        # --------------------------------------------------
+        # Draw individual filter images
+        # --------------------------------------------------
+        for ax, (name, channel, color) in zip(axes_top, channel_info):
+        
+            ax.imshow(
+                channel,
+                origin='lower',
+                cmap='gray',
+                vmin=0,
+                vmax=1,
+                interpolation='nearest',
+                aspect='equal'
+            )
+
+            # Aperture circle
+            aperture = Circle(
+                (x_center, y_center),
+                radius_pix,
+                edgecolor=color,
+                facecolor='none',
+                linewidth=1.5
+            )
+
+            ax.add_patch(aperture)
+
+            # Filter label inside image to avoid extra margins
+            ax.text(
+                0.04, 0.96,
+                name,
+                transform=ax.transAxes,
+                color=color,
+                fontsize=12,
+                fontweight='bold',
+                ha='left',
+                va='top'
+            )
+
+            ax.set_xlim(-0.5, nx - 0.5)
+            ax.set_ylim(-0.5, ny - 0.5)
+
+            ax.set_axis_off()
+
+        # --------------------------------------------------
+        # Draw large RGB composite
+        # --------------------------------------------------
+        ax_rgb.imshow(
+            rgb,
+            origin='lower',
+            interpolation='nearest',
+            aspect='equal'
+        )
+
+        # Aperture circle on RGB composite
+        aperture_rgb = Circle(
+            (x_center, y_center),
+            radius_pix,
+            edgecolor='white',
+            facecolor='none',
+            linewidth=1.8
+        )
+
+        ax_rgb.add_patch(aperture_rgb)
+
+        # Label RGB channels within the image
+        ax_rgb.text(
+            0.02, 0.98,
+            f'R: {red_image}    G: {green_image}    B: {blue_image}',
+            transform=ax_rgb.transAxes,
+            color='white',
+            fontsize=13,
+            fontweight='bold',
+            ha='left',
+            va='top'
+        )
+
+        ax_rgb.set_xlim(-0.5, nx - 0.5)
+        ax_rgb.set_ylim(-0.5, ny - 0.5)
+
+        ax_rgb.set_axis_off()
+
+        if show:
+            plt.show()
+
+        return fig, rgb, cutouts
 
     def save_object(self, filename):
         """
